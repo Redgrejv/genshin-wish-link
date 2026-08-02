@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LOG_SUBPATH_GLOBAL = "AppData/LocalLow/miHoYo/Genshin Impact/output_log.txt"
+LOG_SUBPATH_CHINA = "AppData/LocalLow/miHoYo/原神/output_log.txt"
+GAMEDIR_PATTERN = re.compile(r"[A-Za-z]:/.+(?:GenshinImpact_Data|YuanShen_Data)")
+LINK_PATTERN = re.compile(r"https.+?game_biz=")
+
+
+def find_library_roots():
+    home = os.path.expanduser("~")
+    steam_roots = [
+        os.path.join(home, ".local/share/Steam"),
+        os.path.join(home, ".steam/steam"),
+        os.path.join(home, ".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        os.path.join(home, ".var/app/com.valvesoftware.Steam/.steam/steam"),
+    ]
+    library_dirs = []
+    for root in steam_roots:
+        steamapps = os.path.join(root, "steamapps")
+        if os.path.isdir(steamapps):
+            library_dirs.append(steamapps)
+        vdf_path = os.path.join(steamapps, "libraryfolders.vdf")
+        if os.path.isfile(vdf_path):
+            with open(vdf_path, encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            for lib_path in re.findall(r'"path"\s*"([^"]+)"', content):
+                lib_path = lib_path.replace("\\\\", "/")
+                candidate = os.path.join(lib_path, "steamapps")
+                if os.path.isdir(candidate):
+                    library_dirs.append(candidate)
+    seen = set()
+    unique = []
+    for d in library_dirs:
+        real = os.path.realpath(d)
+        if real not in seen:
+            seen.add(real)
+            unique.append(d)
+    return unique
+
+
+def find_output_logs(region):
+    subpath = LOG_SUBPATH_CHINA if region == "china" else LOG_SUBPATH_GLOBAL
+    matches = []
+    for steamapps in find_library_roots():
+        pattern = os.path.join(steamapps, "compatdata", "*", "pfx", "drive_c", "users", "*", subpath)
+        matches.extend(glob.glob(pattern))
+    matches.sort(key=os.path.getmtime, reverse=True)
+    return matches
+
+
+def prefix_from_log_path(log_path):
+    idx = log_path.find(os.sep + "pfx" + os.sep)
+    return log_path[: idx + len(os.sep + "pfx")]
+
+
+def winpath_to_linux(prefix, windows_path):
+    windows_path = windows_path.replace("\\", "/")
+    drive, rest = windows_path.split(":", 1)
+    rest = rest.lstrip("/")
+    drive_link = os.path.join(prefix, "dosdevices", f"{drive.lower()}:")
+    real_root = os.path.realpath(drive_link)
+    return os.path.join(real_root, rest)
+
+
+def find_game_dir(log_path):
+    with open(log_path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = GAMEDIR_PATTERN.search(line)
+            if m:
+                return m.group(0)
+    return None
+
+
+def find_cache_file(gamedir_linux):
+    webcaches = os.path.join(gamedir_linux, "webCaches")
+    if not os.path.isdir(webcaches):
+        return None
+    versions = [os.path.join(webcaches, d) for d in os.listdir(webcaches)]
+    versions = [v for v in versions if os.path.isdir(v)]
+    if not versions:
+        return None
+    versions.sort(key=os.path.getmtime, reverse=True)
+    cachefile = os.path.join(versions[0], "Cache", "Cache_Data", "data_2")
+    return cachefile if os.path.isfile(cachefile) else None
+
+
+def extract_candidates(cachefile):
+    tmpfile = "/tmp/genshin_ch_data_2"
+    shutil.copyfile(cachefile, tmpfile)
+    try:
+        with open(tmpfile, encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+    finally:
+        os.remove(tmpfile)
+
+    links = []
+    for chunk in content.split("1/0/"):
+        if "webview_gacha" not in chunk:
+            continue
+        m = LINK_PATTERN.search(chunk)
+        if m:
+            links.append(m.group(0))
+    return links
+
+
+def build_test_url(link, api_host):
+    parsed = urllib.parse.urlsplit(link)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    query["lang"] = ["en"]
+    query["gacha_type"] = ["301"]
+    query["size"] = ["5"]
+    new_query = urllib.parse.urlencode(query, doseq=True)
+    return urllib.parse.urlunsplit(("https", api_host, "/gacha_info/api/getGachaLog", new_query, ""))
+
+
+def test_url(link, api_host):
+    test_url_str = build_test_url(link, api_host)
+    req = urllib.request.Request(test_url_str, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+        return data.get("retcode") == 0
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
+        return False
+
+
+def copy_to_clipboard(text):
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(cmd[0]):
+            subprocess.run(cmd, input=text.encode(), check=False)
+            return True
+
+    for qdbus in ("qdbus6", "qdbus"):
+        if shutil.which(qdbus):
+            result = subprocess.run(
+                [qdbus, "org.kde.klipper", "/klipper", "org.kde.klipper.klipper.setClipboardContents", text],
+                check=False,
+            )
+            if result.returncode == 0:
+                return True
+
+    return False
+
+
+def main():
+    region = "china" if len(sys.argv) > 1 and sys.argv[1] == "china" else "global"
+    api_host = "public-operation-hk4e.mihoyo.com" if region == "china" else "public-operation-hk4e-sg.hoyoverse.com"
+
+    log_matches = find_output_logs(region)
+    if not log_matches:
+        print("Не знайдено output_log.txt у жодному Proton-префіксі compatdata.", file=sys.stderr)
+        print("Переконайся, що гра запускалась через Steam+Proton і історію круток відкривали в грі.", file=sys.stderr)
+        sys.exit(1)
+
+    log_path = log_matches[0]
+    prefix = prefix_from_log_path(log_path)
+
+    gamedir = find_game_dir(log_path)
+    if not gamedir:
+        print("Не знайдено шлях гри в логах. Відкрий історію круток у грі і спробуй знову.", file=sys.stderr)
+        sys.exit(1)
+
+    gamedir_linux = winpath_to_linux(prefix, gamedir)
+    cachefile = find_cache_file(gamedir_linux)
+    if not cachefile:
+        print(f"Не знайдено кеш-файл у {gamedir_linux}/webCaches.", file=sys.stderr)
+        print("Відкрий історію круток у грі і спробуй знову.", file=sys.stderr)
+        sys.exit(1)
+
+    links = extract_candidates(cachefile)
+    if not links:
+        print("Посилання не знайдено у кеші. Відкрий історію круток у грі і спробуй знову.", file=sys.stderr)
+        sys.exit(1)
+
+    found_link = None
+    for i, link in enumerate(reversed(links)):
+        print(f"\rChecking link {len(links) - 1 - i}...", end="", file=sys.stderr)
+        if test_url(link, api_host):
+            found_link = link
+            break
+        time.sleep(1)
+    print(file=sys.stderr)
+
+    if not found_link:
+        print("Не вдалося перевірити жодне посилання. Відкрий історію круток у грі і спробуй знову.", file=sys.stderr)
+        sys.exit(1)
+
+    print(found_link)
+    if copy_to_clipboard(found_link):
+        print("Посилання скопійовано в буфер обміну, встав його на paimon.moe", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
